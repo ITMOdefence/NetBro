@@ -7,13 +7,6 @@ size_t nb_strlen(const char *str) {
 }
 
 #ifdef NETBRO_PUNOS
-void *memcpy(void *destination, const void *source, size_t n) {
-    unsigned char *out = destination;
-    const unsigned char *in = source;
-    for (size_t i = 0; i < n; i++) out[i] = in[i];
-    return destination;
-}
-
 void *memmove(void *destination, const void *source, size_t n) {
     unsigned char *out = destination;
     const unsigned char *in = source;
@@ -25,12 +18,6 @@ void *memmove(void *destination, const void *source, size_t n) {
         n--;
         out[n] = in[n];
     }
-    return destination;
-}
-
-void *memset(void *destination, int value, size_t n) {
-    unsigned char *out = destination;
-    for (size_t i = 0; i < n; i++) out[i] = (unsigned char) value;
     return destination;
 }
 
