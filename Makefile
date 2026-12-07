@@ -1,8 +1,9 @@
 CC ?= cc
+PYTHON ?= python3
 PUNOS_CC ?= $(CC)
 PUNOS_DIR ?=
 
-SOURCES := server broker json websocket memory
+SOURCES := server broker brouk json websocket memory
 HOST_OBJECTS := $(addprefix build/host/,$(addsuffix .o,$(SOURCES)))
 PUNOS_OBJECTS := $(addprefix build/punos/,$(addsuffix .o,$(SOURCES)))
 WARNINGS := -std=c11 -Wall -Wextra -Wpedantic -Werror
@@ -13,9 +14,11 @@ PUNOS_START := $(PUNOS_CRT)/crt0.o
 PUNOS_LIBS := $(PUNOS_CRT)/libpunos_crt.a $(PUNOS_SYSCALL)/build/libpunos_syscall.a
 PUNOS_CC_INCLUDES = $(shell $(PUNOS_CC) -print-file-name=include)
 
-.PHONY: all punos clean check-punos-dir
+.PHONY: all punos check clean check-punos-dir
 all: build/netbro
 punos: build/netbro-punos
+check: build/netbro
+	$(PYTHON) tests/integration.py $<
 
 build/netbro: $(HOST_OBJECTS)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
