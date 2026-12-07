@@ -1,213 +1,173 @@
+#include "broker.h"
 #include "json.h"
 
-static bool equal(const char *a, const char *b) {
+bool nb_equal(const char *a, const char *b) {
     size_t size = nb_strlen(a);
     return size == nb_strlen(b) && memcmp(a, b, size) == 0;
 }
 
-static bool config_text(const char *text, char out[NB_MAX_TEXT + 1]) {
-    size_t size = nb_strlen(text);
-    if (size == 0 || size > NB_MAX_TEXT || !nb_utf8(text, size)) return false;
-    for (size_t i = 0; i < size; i++) {
-        unsigned char c = (unsigned char) text[i];
-        if (c < 0x20 || c == 0x7f) return false;
-    }
-    memcpy(out, text, size + 1);
-    return true;
+static bool text_field(const Json *json, unsigned object, const char *key, char out[NB_MAX_TEXT + 1]) {
+    return json_text(json, json_field(json, object, key), out);
 }
 
-bool nb_add_session(NbBroker *broker, const char *id, const char *invite,
-                    const char *width, const char *height) {
-    if (broker->count == NB_MAX_SESSIONS) return false;
-    for (size_t i = 0; i < broker->count; i++) {
-        if (equal(id, broker->sessions[i].id) || equal(invite, broker->sessions[i].invite)) return false;
-    }
-    NbSession *session = &broker->sessions[broker->count];
-    if (!config_text(id, session->id) || !config_text(invite, session->invite) ||
-        !nb_uint(width, nb_strlen(width), &session->width) || session->width == 0 ||
-        !nb_uint(height, nb_strlen(height), &session->height) || session->height == 0) return false;
-    session->revision = 0;
-    session->count = 0;
-    broker->count++;
-    return true;
+static bool uint_field(const Json *json, unsigned object, const char *key, uint32_t *out) {
+    return json_uint(json, json_field(json, object, key), out);
 }
 
-static void start_reply(JsonWriter *reply, const char *type, const char *request) {
-    json_raw(reply, "{\"type\":");
-    json_string(reply, type);
-    if (request != NULL) {
-        json_raw(reply, ",\"request_id\":");
-        json_string(reply, request);
-    }
+static bool read_marker(const Json *json, unsigned object, NbMarker *marker) {
+    return text_field(json, object, "marker_id", marker->id) &&
+           text_field(json, object, "kind", marker->kind) &&
+           uint_field(json, object, "x", &marker->x) && uint_field(json, object, "y", &marker->y);
 }
 
-static void error_reply(NbSend send, void *context, const char *request, const char *code) {
-    char data[256];
-    JsonWriter reply = {.data = data, .capacity = sizeof(data)};
-    start_reply(&reply, "error", request);
-    json_raw(&reply, ",\"code\":");
-    json_string(&reply, code);
-    json_raw(&reply, "}");
-    send(context, -1, data, reply.length, NULL, 0);
+static bool marker_field(const Json *json, NbMarker *marker) {
+    int index = json_field(json, 0, "marker");
+    return index >= 0 && read_marker(json, (unsigned) index, marker);
 }
 
-static void session_fields(JsonWriter *reply, const NbSession *session, uint64_t revision) {
-    json_raw(reply, ",\"session_id\":");
-    json_string(reply, session->id);
-    json_raw(reply, ",\"revision\":");
-    json_number(reply, revision);
-}
-
-static void marker_object(JsonWriter *reply, const NbMarker *marker) {
-    json_raw(reply, "{\"marker_id\":");
-    json_string(reply, marker->id);
-    json_raw(reply, ",\"kind\":");
-    json_string(reply, marker->kind);
-    json_raw(reply, ",\"x\":");
-    json_number(reply, marker->x);
-    json_raw(reply, ",\"y\":");
-    json_number(reply, marker->y);
-    json_raw(reply, "}");
-}
-
-static void snapshot(NbSend send, void *context, const char *request, const NbSession *session, int index, int *joined) {
-    char data[NB_MAX_REPLY];
-    JsonWriter reply = {.data = data, .capacity = sizeof(data)};
-    start_reply(&reply, "snapshot", request);
-    session_fields(&reply, session, session->revision);
-    json_raw(&reply, ",\"field\":{\"width\":");
-    json_number(&reply, session->width);
-    json_raw(&reply, ",\"height\":");
-    json_number(&reply, session->height);
-    json_raw(&reply, "},\"markers\":[");
-    for (size_t i = 0; i < session->count; i++) {
-        if (i != 0) json_raw(&reply, ",");
-        marker_object(&reply, &session->markers[i]);
-    }
-    json_raw(&reply, "]}");
-    if (reply.failed) {
-        error_reply(send, context, request, "server_limit");
-        return;
-    }
-    *joined = index;
-    send(context, -1, data, reply.length, NULL, 0);
-}
-
-static void join_session(NbBroker *broker, int *joined, const Json *json,
-                         const char *request, NbSend send, void *context) {
-    char invite[NB_MAX_TEXT + 1];
-    if (!json_text(json, json_field(json, 0, "invite"), invite)) {
-        error_reply(send, context, request, "invalid_message");
-        return;
-    }
-    for (size_t i = 0; i < broker->count; i++) {
-        if (!equal(invite, broker->sessions[i].invite)) continue;
-        if (*joined >= 0 && *joined != (int) i) {
-            error_reply(send, context, request, "already_joined");
-            return;
-        }
-        snapshot(send, context, request, &broker->sessions[i], (int) i, joined);
-        return;
-    }
-    error_reply(send, context, request, "invalid_invite");
-}
-
-static bool read_marker(const Json *json, const NbSession *session, NbMarker *marker) {
-    int found = json_field(json, 0, "marker");
-    if (found < 0) return false;
-    unsigned object = (unsigned) found;
-    return json_text(json, json_field(json, object, "marker_id"), marker->id) &&
-           json_text(json, json_field(json, object, "kind"), marker->kind) &&
-           json_uint(json, json_field(json, object, "x"), &marker->x) &&
-           json_uint(json, json_field(json, object, "y"), &marker->y) &&
-           marker->x < session->width && marker->y < session->height;
-}
-
-static size_t find_marker(const NbSession *session, const char *id) {
-    for (size_t i = 0; i < session->count; i++) {
-        if (equal(id, session->markers[i].id)) return i;
-    }
-    return session->count;
-}
-
-static void marker_event(JsonWriter *reply, const NbSession *session,
-                         const NbMarker *marker, const char *request, bool deleting) {
-    start_reply(reply, deleting ? "marker_deleted" : "marker_upserted", request);
-    session_fields(reply, session, session->revision + 1);
-    if (deleting) {
-        json_raw(reply, ",\"marker_id\":");
-        json_string(reply, marker->id);
-    } else {
-        json_raw(reply, ",\"marker\":");
-        marker_object(reply, marker);
-    }
-    json_raw(reply, "}");
-}
-
-static void change_marker(NbSession *session, int index, const Json *json, const char *request,
-                          bool deleting, NbSend send, void *context) {
-    NbMarker marker = {0};
-    bool valid = deleting ? json_text(json, json_field(json, 0, "marker_id"), marker.id)
-                          : read_marker(json, session, &marker);
-    if (!valid) {
-        error_reply(send, context, request, "invalid_message");
-        return;
-    }
-    size_t position = find_marker(session, marker.id);
-    if (deleting && position == session->count) {
-        error_reply(send, context, request, "marker_not_found");
-        return;
-    }
-    if (session->revision == UINT64_MAX || (position == session->count && position == NB_MAX_MARKERS)) {
-        error_reply(send, context, request, "server_limit");
-        return;
-    }
-    char data[640], origin[640];
-    JsonWriter reply = {.data = data, .capacity = sizeof(data)};
-    JsonWriter own = {.data = origin, .capacity = sizeof(origin)};
-    marker_event(&reply, session, &marker, NULL, deleting);
-    marker_event(&own, session, &marker, request, deleting);
-    if (reply.failed || own.failed) {
-        error_reply(send, context, request, "server_limit");
-        return;
-    }
-    if (deleting) {
-        session->count--;
-        if (position != session->count) session->markers[position] = session->markers[session->count];
-    } else {
-        if (position == session->count) session->count++;
-        session->markers[position] = marker;
-    }
-    session->revision++;
-    send(context, index, data, reply.length, origin, own.length);
-}
-
-void nb_command(NbBroker *broker, int *joined, const char *data, size_t length,
-                NbSend send, void *context) {
+bool nb_parse_command(NbCommand *command, const char *data, size_t length) {
     Json json;
     char request[NB_MAX_TEXT + 1], type[NB_MAX_TEXT + 1];
-    if (!json_parse(&json, data, length)) {
-        error_reply(send, context, NULL, "invalid_message");
-        return;
+    if (!json_parse(&json, data, length) || !text_field(&json, 0, "request_id", request)) return false;
+    memcpy(command->request, request, nb_strlen(request) + 1);
+    if (!text_field(&json, 0, "type", type)) return false;
+    if (nb_equal(type, "join")) {
+        command->type = NB_JOIN;
+        return text_field(&json, 0, "invite", command->input.invite);
     }
-    if (!json_text(&json, json_field(&json, 0, "request_id"), request)) {
-        error_reply(send, context, NULL, "invalid_message");
-        return;
+    if (nb_equal(type, "upsert_marker")) {
+        command->type = NB_UPSERT;
+        return marker_field(&json, &command->input.marker);
     }
-    if (!json_text(&json, json_field(&json, 0, "type"), type)) {
-        error_reply(send, context, request, "invalid_message");
-        return;
+    if (nb_equal(type, "delete_marker")) {
+        command->type = NB_DELETE;
+        return text_field(&json, 0, "marker_id", command->input.marker.id);
     }
-    if (equal(type, "join")) {
-        join_session(broker, joined, &json, request, send, context);
-        return;
-    }
-    bool deleting = equal(type, "delete_marker");
-    if (!deleting && !equal(type, "upsert_marker")) {
-        error_reply(send, context, request, "invalid_message");
-    } else if (*joined < 0) {
-        error_reply(send, context, request, "not_joined");
+    return false;
+}
+
+const char *nb_method(NbCommandType type) {
+    static const char *const methods[] = {"netbro.join", "netbro.upsert_marker", "netbro.delete_marker"};
+    return methods[type];
+}
+
+static void string_field(JsonWriter *writer, const char *prefix, const char *value) {
+    json_raw(writer, prefix);
+    json_string(writer, value);
+}
+
+static void number_field(JsonWriter *writer, const char *prefix, uint64_t value) {
+    json_raw(writer, prefix);
+    json_number(writer, value);
+}
+
+static void write_marker(JsonWriter *writer, const NbMarker *marker) {
+    string_field(writer, "{\"marker_id\":", marker->id);
+    string_field(writer, ",\"kind\":", marker->kind);
+    number_field(writer, ",\"x\":", marker->x);
+    number_field(writer, ",\"y\":", marker->y);
+    json_raw(writer, "}");
+}
+
+size_t nb_backend_payload(char out[NB_MAX_MESSAGE], const NbCommand *command,
+                          const char *session, uint64_t deadline) {
+    JsonWriter writer = {.data = out, .capacity = NB_MAX_MESSAGE};
+    number_field(&writer, "{\"expires_at_ms\":", deadline);
+    if (command->type == NB_JOIN) {
+        string_field(&writer, ",\"invite\":", command->input.invite);
     } else {
-        change_marker(&broker->sessions[*joined], *joined, &json, request, deleting, send, context);
+        string_field(&writer, ",\"session_id\":", session);
+        if (command->type == NB_UPSERT) {
+            json_raw(&writer, ",\"marker\":");
+            write_marker(&writer, &command->input.marker);
+        } else {
+            string_field(&writer, ",\"marker_id\":", command->input.marker.id);
+        }
     }
+    json_raw(&writer, "}");
+    return writer.failed ? 0 : writer.length;
+}
+
+size_t nb_error(char out[320], const char *request, const char *code) {
+    JsonWriter writer = {.data = out, .capacity = 320};
+    json_raw(&writer, "{\"type\":\"error\"");
+    if (*request) string_field(&writer, ",\"request_id\":", request);
+    string_field(&writer, ",\"code\":", code);
+    json_raw(&writer, "}");
+    return writer.length;
+}
+
+static bool write_snapshot(JsonWriter *writer, const Json *json) {
+    int field = json_field(json, 0, "field"), markers = json_field(json, 0, "markers");
+    uint32_t width, height;
+    if (field < 0 || !uint_field(json, (unsigned) field, "width", &width) || width == 0 ||
+        !uint_field(json, (unsigned) field, "height", &height) || height == 0 ||
+        markers < 0 || json->tokens[markers].type != JSON_ARRAY) return false;
+
+    number_field(writer, ",\"field\":{\"width\":", width);
+    number_field(writer, ",\"height\":", height);
+    json_raw(writer, "},\"markers\":[");
+    unsigned count = 0;
+    for (unsigned i = (unsigned) markers + 1; i < json->tokens[markers].next; i = json->tokens[i].next) {
+        NbMarker marker;
+        if (count == NB_MAX_MARKERS || !read_marker(json, i, &marker) ||
+            marker.x >= width || marker.y >= height) return false;
+        if (count++ != 0) json_raw(writer, ",");
+        write_marker(writer, &marker);
+    }
+    json_raw(writer, "]");
+    return true;
+}
+
+size_t nb_backend_reply(char out[NB_MAX_REPLY], NbVersion *version, const NbCommand *command,
+                        uint32_t status, const char *data, size_t length) {
+    Json json;
+    static const char *const expected[] = {"snapshot", "marker_upserted", "marker_deleted"};
+    char type[NB_MAX_TEXT + 1];
+    if (!nb_utf8(data, length) || !json_parse(&json, data, length) ||
+        !text_field(&json, 0, "type", type)) return 0;
+    if (status == 1) {
+        char code[NB_MAX_TEXT + 1];
+        if (!nb_equal(type, "error") || !text_field(&json, 0, "code", code)) return 0;
+        return nb_error(out, command->request, code);
+    }
+    if (status != 0 || !nb_equal(type, expected[command->type]) ||
+        !text_field(&json, 0, "session_id", version->session) ||
+        !json_uint64(&json, json_field(&json, 0, "revision"), &version->revision)) return 0;
+
+    JsonWriter writer = {.data = out, .capacity = NB_MAX_REPLY};
+    string_field(&writer, "{\"type\":", type);
+    if (command->type == NB_JOIN) string_field(&writer, ",\"request_id\":", command->request);
+    string_field(&writer, ",\"session_id\":", version->session);
+    number_field(&writer, ",\"revision\":", version->revision);
+    switch (command->type) {
+        case NB_JOIN:
+            if (!write_snapshot(&writer, &json)) return 0;
+            break;
+        case NB_UPSERT: {
+            NbMarker marker;
+            if (!marker_field(&json, &marker) || !nb_equal(marker.id, command->input.marker.id)) return 0;
+            json_raw(&writer, ",\"marker\":");
+            write_marker(&writer, &marker);
+            break;
+        }
+        case NB_DELETE: {
+            char marker_id[NB_MAX_TEXT + 1];
+            if (!text_field(&json, 0, "marker_id", marker_id) ||
+                !nb_equal(marker_id, command->input.marker.id)) return 0;
+            string_field(&writer, ",\"marker_id\":", marker_id);
+            break;
+        }
+    }
+    json_raw(&writer, "}");
+    return writer.failed ? 0 : writer.length;
+}
+
+size_t nb_origin_event(char out[768], const char *event, size_t length, const char *request) {
+    if (length == 0 || length > 768) return 0;
+    memcpy(out, event, length - 1);
+    JsonWriter writer = {.data = out, .length = length - 1, .capacity = 768};
+    string_field(&writer, ",\"request_id\":", request);
+    json_raw(&writer, "}");
+    return writer.failed ? 0 : writer.length;
 }

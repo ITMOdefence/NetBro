@@ -228,6 +228,19 @@ bool json_uint(const Json *json, int index, uint32_t *out) {
     return nb_uint(json->data + token->start, token->length, out);
 }
 
+bool json_uint64(const Json *json, int index, uint64_t *out) {
+    if (index < 0 || json->tokens[index].type != JSON_NUMBER) return false;
+    const JsonToken *token = &json->tokens[index];
+    uint64_t number_value = 0;
+    for (size_t i = 0; i < token->length; i++) {
+        char ch = json->data[token->start + i];
+        if (!digit(ch) || number_value > (UINT64_MAX - (unsigned) (ch - '0')) / 10) return false;
+        number_value = number_value * 10 + (unsigned) (ch - '0');
+    }
+    *out = number_value;
+    return true;
+}
+
 static void append(JsonWriter *writer, const char *data, size_t size) {
     if (writer->failed || size > writer->capacity - writer->length) {
         writer->failed = true;
